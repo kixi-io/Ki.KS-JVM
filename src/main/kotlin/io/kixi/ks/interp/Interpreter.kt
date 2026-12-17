@@ -1222,7 +1222,7 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
         // crate's code (a class's own property of that name, above, comes first)
         if (name == IS_MAIN) return fileScope == null
 
-        // The built-in concurrency functions: async, await, wait, scope, timeout, yield
+        // The built-in concurrency functions: async, attempt, await, wait, scope, timeout, yield
         TaskBuiltins.find(name)?.let {
             if (runtime.concurrency) return it
             throw RuntimeError(

@@ -9,8 +9,8 @@ import io.kixi.uom.Quantity
 import io.kixi.uom.Time
 
 /**
- * KS's built-in functions for concurrency: `async`, `await`, `wait`, `scope`,
- * `timeout` and `yield`. See [TaskDomain] for the model.
+ * KS's built-in functions for concurrency: `async`, `attempt`, `await`,
+ * `wait`, `scope`, `timeout` and `yield`. See [TaskDomain] for the model.
  *
  * They are found by name after a script's own variables and functions (see
  * `Interpreter.lookupIdentifier`), so a script that already uses one of these
@@ -46,7 +46,11 @@ internal object TaskBuiltins {
     private val ALL: Map<String, Callable> = listOf(
         Builtin("async") { interp, args, loc ->
             val body = block("async", args, 1, loc)
-            interp.withTasks { d, me -> d.spawn(me, loc) { body.call(interp, emptyList(), loc) } }
+            interp.withTasks { d, me -> d.spawn(me, loc, tolerant = false) { body.call(interp, emptyList(), loc) } }
+        },
+        Builtin("attempt") { interp, args, loc ->
+            val body = block("attempt", args, 1, loc)
+            interp.withTasks { d, me -> d.spawn(me, loc, tolerant = true) { body.call(interp, emptyList(), loc) } }
         },
         Builtin("await") { interp, args, loc ->
             if (args.size != 1) throw ArityError("await", 1, args.size, loc)
@@ -62,7 +66,7 @@ internal object TaskBuiltins {
         Builtin("wait") { interp, args, loc ->
             if (args.size != 1) throw ArityError("wait", 1, args.size, loc)
             val nanos = nanos("wait", args[0], loc)
-            interp.withTasks { d, me -> d.sleep(me, nanos) }
+            interp.withTasks { d, me -> d.sleep(me, nanos, loc) }
             null
         },
         Builtin("scope") { interp, args, loc ->
@@ -91,7 +95,7 @@ internal object TaskBuiltins {
     }
 
     private fun notATask(value: Any?, loc: SourceLocation?) = TypeError(
-        "await takes a task (what async gives) or a list of tasks, not ${value?.let { it::class.simpleName } ?: "nil"}", loc
+        "await takes a task (what async or attempt gives) or a list of tasks, not ${value?.let { it::class.simpleName } ?: "nil"}", loc
     )
 
     /** A time quantity (`500ms`, `2s`, `5min`) or a `Duration`, in nanoseconds. */

@@ -48,6 +48,9 @@ internal class TaskScope(val owner: KSTask) {
 
     /** True once its owner has left it. */
     var closed = false
+
+    /** Tasks started with `attempt` that failed; one nobody awaited is reported when the scope ends. */
+    val failedAttempts = ArrayList<KSTask>()
 }
 
 /**
@@ -58,7 +61,13 @@ class KSTask internal constructor(
     private val domain: TaskDomain,
     /** 0 for the script's own (root) task; tasks are numbered in the order they start. */
     val id: Int,
-    internal val parentScope: TaskScope?
+    internal val parentScope: TaskScope?,
+    /**
+     * True for a task started with `attempt`: its failure does not stop its
+     * scope; `await` throws it, and a failure nobody awaited is thrown when
+     * the scope ends.
+     */
+    internal val tolerant: Boolean = false
 ) : KSMembers {
 
     internal enum class State { READY, RUNNING, PARKED, BLOCKING, DONE }
@@ -86,6 +95,15 @@ class KSTask internal constructor(
     @Volatile internal var signalled = false
     @Volatile internal var cancelled = false
     internal var pendingError: RuntimeError? = null
+
+    /** True once an `await` has thrown this task's error, or its host has been told of it. */
+    @Volatile internal var observed = false
+
+    /** True for code that must return at once (see [TaskDomain.submit]): it may not wait or start tasks. */
+    internal var noWait = false
+
+    /** Told of the failure of a task a host submitted (see [TaskDomain.submit]). */
+    internal var onError: ((Throwable) -> Unit)? = null
 
     @Volatile internal var done = false
     internal var result: Any? = null
@@ -216,8 +234,8 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
     val nanoTime: Long get() = if (virtualTime) lock.withLock { virtualNow } else System.nanoTime()
 
     /** How many tasks (not counting the script's own) have not ended. For hosts and tests. */
-    val liveTasks: Int get() = lock.withLock { liveCount }
-    private var liveCount = 0
+    val liveTasks: Int get() = lock.withLock { live.size }
+    private val live = LinkedHashSet<KSTask>()
 
     /** How many tasks this interpreter's scripts have started so far. */
     val tasksStarted: Int get() = lock.withLock { nextId - 1 }
@@ -227,6 +245,16 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
 
     /** A [cancelAll] that came before the script it is for had started. */
     private var cancelNext = false
+
+    /**
+     * True while the root task is an event's own run ([submit] with no script
+     * running) and not a script's: another thread that wants to run a script
+     * waits for it to end instead of being refused.
+     */
+    @Volatile private var eventRun = false
+
+    /** The global scope of the script that is running: where a submitted task starts. */
+    private var rootEnv: Environment? = null
 
     // ------------------------------------------------------------------
     // The root task
@@ -238,6 +266,11 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
      */
     internal fun <T> rootRun(body: () -> T): T {
         enterRoot()
+        return asRoot(body)
+    }
+
+    /** [rootRun] for a caller that has already made itself the root task. */
+    private fun <T> asRoot(body: () -> T): T {
         var result: T? = null
         var failure: Throwable? = null
         try {
@@ -257,12 +290,12 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
      */
     internal fun runningHere(): KSTask? {
         val task = current
-        if (task == null) {
-            if (rootActive) throw busy()
-            return null
-        }
-        if (task.thread !== Thread.currentThread()) throw busy()
-        return task
+        if (task != null && task.thread === Thread.currentThread()) return task
+        // Another thread's run. An event's own run ([submit]) is short: the caller
+        // waits for it in [enterRoot]. A script's is not, and is refused.
+        // Read together, under the lock: a run that is just starting sets both.
+        lock.withLock { if ((current != null || rootActive) && !eventRun) throw busy() }
+        return null
     }
 
     private fun busy() = IllegalStateException(
@@ -271,8 +304,21 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
     )
 
     /** Makes the calling thread the root task and gives it the baton. */
-    private fun enterRoot() = lock.withLock {
-        if (rootActive || current != null) throw busy()
+    private fun enterRoot() {
+        while (true) {
+            lock.withLock {
+                if (!rootActive && current == null) {
+                    enterRootLocked(noWait = false)
+                    return
+                }
+                if (!eventRun) throw busy()
+            }
+            Thread.sleep(1)     // an event's own run is ending
+        }
+    }
+
+    private fun enterRootLocked(noWait: Boolean, event: Boolean = false) {
+        eventRun = event
         rootActive = true
         root.thread = Thread.currentThread()
         root.cancelled = cancelNext
@@ -281,9 +327,11 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
         root.pendingError = null
         root.inJoin = false
         root.awaiting = null
+        root.noWait = noWait
         root.scopes.clear()
         root.scopes.add(TaskScope(root))
         root.state = KSTask.State.RUNNING
+        rootEnv = interp.environment.global()
         current = root
     }
 
@@ -313,30 +361,50 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
     // the baton, passed as `me`.
     // ------------------------------------------------------------------
 
-    /** `async { }`: starts a task in [me]'s innermost scope. It first runs when [me] next waits. */
-    internal fun spawn(me: KSTask, location: SourceLocation?, body: () -> Any?): KSTask {
+    /**
+     * `async { }` and `attempt { }`: starts a task in [me]'s innermost scope.
+     * It first runs when [me] next waits. A [tolerant] one (`attempt`) keeps
+     * its failure to itself until it is awaited.
+     */
+    internal fun spawn(me: KSTask, location: SourceLocation?, tolerant: Boolean, body: () -> Any?): KSTask {
         checkpoint(me)
+        mustNotWait(me, "start a task", location)
         val scope = me.scopes.last()
         val task = lock.withLock {
-            if (liveCount >= maxTasks) throw RuntimeError(
-                "More than $maxTasks tasks are running at once", location,
-                suggestion = "Start them in batches and await each batch before the next"
-            )
-            KSTask(this, nextId++, scope).also { it.env = interp.environment }
+            if (live.size >= maxTasks) throw tooMany(location)
+            KSTask(this, nextId++, scope, tolerant).also { it.env = interp.environment }
         }
-        val thread = Thread(null, { runTask(task, body) }, "ks-task-${task.id}", stackSize).apply { isDaemon = true }
-        try {
-            thread.start()      // it waits at its gate until the scheduler gives it the baton
-        } catch (e: OutOfMemoryError) {
-            throw RuntimeError("This computer cannot run another task now (${e.message})", location, e)
-        }
+        startThread(task, body, location)
         lock.withLock {
             scope.children.add(task)
             scope.live++
-            liveCount++
+            live.add(task)
             ready.addLast(task)
         }
         return task
+    }
+
+    private fun tooMany(location: SourceLocation?) = RuntimeError(
+        "More than $maxTasks tasks are running at once", location,
+        suggestion = "Start them in batches and await each batch before the next"
+    )
+
+    /** Starts [task]'s thread, which waits at its gate until the scheduler gives it the baton. */
+    private fun startThread(task: KSTask, body: () -> Any?, location: SourceLocation?) {
+        val thread = Thread(null, { runTask(task, body) }, "ks-task-${task.id}", stackSize).apply { isDaemon = true }
+        try {
+            thread.start()
+        } catch (e: OutOfMemoryError) {
+            throw RuntimeError("This computer cannot run another task now (${e.message})", location, e)
+        }
+    }
+
+    /** Refuses a wait in code that must return at once (see [submit]). */
+    private fun mustNotWait(me: KSTask, what: String, location: SourceLocation?) {
+        if (me.noWait) throw RuntimeError(
+            "This code cannot $what: it must return at once, because its host runs it where nothing may wait", location,
+            suggestion = "Have the host run it where it may wait (in LabNexus, subscribe the handler with DispatchMode.Worker)"
+        )
     }
 
     private fun runTask(task: KSTask, body: () -> Any?) {
@@ -362,24 +430,35 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
             task.error = failure
             task.state = KSTask.State.DONE
             task.done = true
-            liveCount--
+            live.remove(task)
             for (j in task.joiners) wakeLocked(j)
             task.joiners.clear()
             val parent = task.parentScope!!
             parent.live--
             parent.children.remove(task)
-            if (failure != null && !task.cancelled) abortLocked(parent, failure)
+            if (failure != null && !task.cancelled) {
+                when {
+                    task.onError != null -> task.observed = true        // its host is told, below
+                    task.tolerant -> parent.failedAttempts.add(task)    // await throws it; else the scope's end does
+                    else -> abortLocked(parent, failure)
+                }
+            }
             if (parent.live == 0) wakeLocked(parent.owner)
             dispatchNextLocked()
+        }
+        if (failure != null && !task.cancelled) task.onError?.let { tell ->
+            try { tell(failure) } catch (_: Throwable) { /* a host's own failure is not the script's */ }
         }
     }
 
     /** `await(task)`: [target]'s value, once it has ended; throws its error. */
     internal fun await(me: KSTask, target: KSTask, location: SourceLocation?): Any? {
         checkpoint(me)
+        var refused = false
         while (true) {
             val parked = lock.withLock {
                 if (target.done) return@withLock null
+                if (me.noWait) return@withLock null.also { refused = true }
                 target.joiners.add(me)
                 me.awaiting = target
                 parkLocked(me, interruptible = true)
@@ -391,15 +470,20 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
             }
             checkpoint(me)
         }
+        if (refused) mustNotWait(me, "wait for a task that has not ended", location)
         if (target.cancelled) throw CancelledError("The awaited task was cancelled", location)
-        target.error?.let { throw it }
+        target.error?.let {
+            target.observed = true
+            throw it
+        }
         return target.result
     }
 
     /** `wait(time)`: gives up the baton for [nanos]. */
-    internal fun sleep(me: KSTask, nanos: Long) {
+    internal fun sleep(me: KSTask, nanos: Long, location: SourceLocation? = null) {
         if (nanos <= 0L) return yieldNow(me)
         checkpoint(me)
+        mustNotWait(me, "wait", location)
         var fired = false
         val timer = lock.withLock { addTimerLocked(nanos) { fired = true; wakeLocked(me) } }
         try {
@@ -417,7 +501,7 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
     internal fun yieldNow(me: KSTask) {
         checkpoint(me)
         val wait = lock.withLock {
-            if (ready.isEmpty()) false
+            if (ready.isEmpty() || me.noWait) false
             else {
                 saveState(me)
                 me.state = KSTask.State.READY
@@ -474,6 +558,7 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
      * is cancelled while it runs, its thread is interrupted.
      */
     internal fun <T> blocking(me: KSTask, block: () -> T): T {
+        mustNotWait(me, "make a call that waits", null)
         while (true) {
             checkpoint(me)
             val out = lock.withLock {
@@ -504,6 +589,126 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
         failure?.let { throw it }
         @Suppress("UNCHECKED_CAST")
         return result as T
+    }
+
+    /**
+     * Runs [body] in this interpreter from any thread: how an event from
+     * outside (a bus message, an instrument's callback) reaches script code.
+     *
+     * - **A script is running:** [body] becomes one of its tasks and takes its
+     *   turn with the others, so it never runs at the same instant as script
+     *   code. This call returns at once. The script does not end before the
+     *   task has, as with any task; cancelling the script cancels it.
+     * - **No script is running:** [body] runs now, on the calling thread, as
+     *   a script of its own, and this call returns when it has ended. A
+     *   script that another thread starts meanwhile waits for it to end.
+     *
+     * A failure in [body] is given to [onError] and never stops the script.
+     * With [mayWait] false, [body] must return at once: `wait`, a wait for an
+     * unfinished task, a blocking host call or starting a task is an error.
+     * A host passes false when it calls from a thread that must not be held,
+     * its user-interface thread above all.
+     *
+     * ```kotlin
+     * bus.subscribe("plate.read") { _, payload ->
+     *     interp.concurrency.submit(onError = { log(it) }) { interp.execute("onPlate()") }
+     * }
+     * ```
+     */
+    fun submit(mayWait: Boolean = true, onError: (Throwable) -> Unit, body: () -> Any?) {
+        while (true) {
+            var task: KSTask? = null
+            var failure: Throwable? = null
+            val how = lock.withLock {
+                if (!rootActive && current == null) {
+                    enterRootLocked(noWait = !mayWait, event = true)
+                    return@withLock INLINE
+                }
+                val scope = root.scopes.firstOrNull()
+                // A script that is ending, or code that must return at once: after it, not in it.
+                if (!rootActive || scope == null || scope.closed || root.noWait) return@withLock LATER
+                if (live.size >= maxTasks) {
+                    failure = tooMany(null)
+                    return@withLock REFUSED
+                }
+                task = KSTask(this, nextId++, scope, tolerant = true).also {
+                    it.env = rootEnv
+                    it.noWait = !mayWait
+                    it.onError = onError
+                    scope.children.add(it)
+                    scope.live++
+                    live.add(it)
+                }
+                QUEUED
+            }
+            when (how) {
+                INLINE -> {
+                    try {
+                        asRoot(body)
+                    } catch (t: Throwable) {
+                        onError(t)
+                    }
+                    return
+                }
+                QUEUED -> {
+                    val queued = task!!
+                    try {
+                        startThread(queued, body, null)
+                    } catch (t: Throwable) {
+                        lock.withLock { forgetLocked(queued) }
+                        onError(t)
+                        return
+                    }
+                    lock.withLock { if (current == null) runLocked(queued) else ready.addLast(queued) }
+                    return
+                }
+                REFUSED -> {
+                    onError(failure!!)
+                    return
+                }
+                else -> Thread.sleep(1)     // LATER: the run that is ending, or the short one, is over in a moment
+            }
+        }
+    }
+
+    /** Takes back a task that was counted in but whose thread could not start. */
+    private fun forgetLocked(task: KSTask) {
+        val scope = task.parentScope!!
+        task.done = true
+        task.cancelled = true
+        task.state = KSTask.State.DONE
+        live.remove(task)
+        scope.children.remove(task)
+        scope.live--
+        if (scope.live == 0) wakeLocked(scope.owner)
+    }
+
+    /**
+     * What every task is doing now, a line each: for a host's diagnostics and
+     * for a test that has waited too long.
+     *
+     * ```
+     * script: waiting for its tasks to end (2 left)
+     * task 1: awaiting task 2
+     * task 2: in a host call
+     * ```
+     */
+    fun describe(): String = lock.withLock {
+        fun what(t: KSTask): String = when {
+            t.state == KSTask.State.RUNNING -> "running"
+            t.state == KSTask.State.READY -> "ready to run"
+            t.state == KSTask.State.BLOCKING -> "in a host call"
+            t.state == KSTask.State.DONE -> "ended"
+            t.inJoin -> "waiting for its tasks to end (${t.scopes.lastOrNull()?.live ?: 0} left)"
+            t.awaiting != null -> "awaiting task ${t.awaiting!!.id}"
+            else -> "waiting for a time"
+        } + (if (t.cancelled) ", cancelled" else "") + (if (t.signalled && !t.cancelled) ", signalled" else "")
+        buildString {
+            append("script: ").append(if (rootActive) what(root) else "not running")
+            for (t in live) append("\ntask ").append(t.id).append(": ").append(what(t))
+            append("\n(").append(ready.size).append(" ready, ").append(parked.size).append(" parked, ")
+            append(blockingCount).append(" in host calls, ").append(realTimers + virtualTimers.size).append(" timers)")
+        }
     }
 
     /**
@@ -565,14 +770,20 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
             lock.withLock { if (scope.live == 0) null else parkLocked(me, interruptible = false) } ?: break
             resume(me)
         }
-        lock.withLock {
+        val unawaited = lock.withLock {
             me.inJoin = false
             scope.closed = true
             me.scopes.remove(scope)
+            scope.failedAttempts.firstOrNull { !it.observed }
         }
         if (failure is ScopeAbortSignal && failure.scope === scope) throw scope.failure!!
         if (failure != null) throw failure
         scope.failure?.let { throw it }
+        // An attempt that failed and that nobody awaited: its error is not lost.
+        unawaited?.let {
+            it.observed = true
+            throw it.error!!
+        }
         return result
     }
 
@@ -739,6 +950,11 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
     }
 
     private companion object {
+        const val INLINE = 0
+        const val QUEUED = 1
+        const val LATER = 2
+        const val REFUSED = 3
+
         /** One daemon thread for every interpreter's real-time timers; it ends when unused. */
         val TIMERS: ScheduledThreadPoolExecutor by lazy {
             ScheduledThreadPoolExecutor(1) { r -> Thread(r, "ks-timers").apply { isDaemon = true } }.apply {

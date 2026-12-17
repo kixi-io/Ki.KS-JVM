@@ -20,8 +20,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * KS concurrency (KS-Language-Manual.md, "Concurrency"; the model is in
- * [TaskDomain]): `async`, `await`, `wait`, `scope`, `timeout`, `yield`, and
- * the host seam [Interpreter.blocking].
+ * [TaskDomain]): `async`, `attempt`, `await`, `wait`, `scope`, `timeout`,
+ * `yield`, and the host seams [Interpreter.blocking] and [TaskDomain.submit].
  *
  * What the tests pin down:
  * - a script and its tasks take turns, in the order they became ready, and a
@@ -35,6 +35,11 @@ import java.util.concurrent.TimeUnit
  * order of wake-ups is exact. The few that need a real clock say so.
  */
 class ConcurrencyTest : FunSpec({
+
+    // A test that hangs (a lost wake-up) is reported with what each task was doing, and fails.
+    val watchdog = TaskWatchdog()
+    beforeTest { watchdog.arm(it.name.name) }
+    afterTest { watchdog.disarm() }
 
     /** A script's run: what it said, line by line, and the interpreter it ran in. */
     class Run(val interp: Interpreter, private val out: StringWriter) {
@@ -51,7 +56,7 @@ class ConcurrencyTest : FunSpec({
             )
         )
         if (virtual) interp.concurrency.virtualTime = true
-        return Run(interp, out)
+        return Run(watchdog.watch(interp), out)
     }
 
     /** Runs [source] in virtual time (or by the real clock) and returns what it said. */
@@ -410,6 +415,96 @@ class ConcurrencyTest : FunSpec({
     }
 
     // ------------------------------------------------------------------
+    // attempt: a task that may fail
+    // ------------------------------------------------------------------
+
+    test("an attempt's failure is thrown where it is awaited, and catching it there is enough") {
+        run(
+            """
+            let t = attempt { wait(1s); throw "bad well" }
+            let got = try { await(t) } catch(e) { "skipped" }
+            say got
+            say t.isFailed
+            say "script continues"
+            """
+        ) shouldBe listOf("skipped", "true", "script continues")
+    }
+
+    test("an attempt that fails does not touch the other tasks, whenever it fails") {
+        // C3 fails first, while the script is still awaiting A1: nothing is cancelled,
+        // and the failure is there to catch when the loop reaches it.
+        run(
+            """
+            fun measure(well: String, after: Int): String {
+                wait(after * 1s)
+                if well == "C3" throw "no liquid in C3"
+                return "${'$'}well ok"
+            }
+            let tasks = [attempt { measure("A1", 30) }, attempt { measure("B2", 20) }, attempt { measure("C3", 1) }]
+            for t in tasks {
+                say try { await(t) } catch(e) { "failed" }
+            }
+            """
+        ) shouldBe listOf("A1 ok", "B2 ok", "failed")
+    }
+
+    test("an attempt that fails and that nobody awaits fails its scope when the scope ends: no error is lost") {
+        val r = interpreter()
+        shouldThrow<RuntimeError> {
+            r.interp.execute(
+                """
+                attempt { wait(1s); throw "bad well" }
+                async { wait(1min); say "the other work was done first" }
+                wait(2min)
+                say "end of script"
+                """.trimIndent()
+            )
+        }.message shouldContain "bad well"
+        r.lines shouldBe listOf("the other work was done first", "end of script")
+    }
+
+    test("an attempt awaited by another task has been seen to") {
+        run(
+            """
+            let t = attempt { throw "bad well" }
+            let watcher = async { try { await(t) } catch(e) { "watcher saw it" } }
+            say await(watcher)
+            """
+        ) shouldBe listOf("watcher saw it")
+    }
+
+    test("an attempt is still a task of its scope: a failing async cancels it, and it can be cancelled") {
+        run(
+            """
+            try {
+                scope {
+                    attempt { try { wait(1h) } finally { say "attempt cancelled" } }
+                    async { wait(1s); throw "pump jammed" }
+                    wait(1h)
+                }
+            } catch(e) { say "scope failed" }
+            let t = attempt { wait(1h) }
+            wait(1s)
+            t.cancel()
+            say try { await(t) } catch(e: CancelledError) { "cancelled" }
+            """
+        ) shouldBe listOf("attempt cancelled", "scope failed", "cancelled")
+    }
+
+    test("inside an attempt, async still fails fast: the attempt fails with its task's error") {
+        run(
+            """
+            let t = attempt {
+                async { wait(1s); throw "inner" }
+                wait(1h)
+                "never"
+            }
+            say try { await(t) } catch(e) { "attempt failed" }
+            """
+        ) shouldBe listOf("attempt failed")
+    }
+
+    // ------------------------------------------------------------------
     // Cancellation
     // ------------------------------------------------------------------
 
@@ -621,8 +716,15 @@ class ConcurrencyTest : FunSpec({
                 "stopped: ${'$'}e"
             }
             say result
-            let t = async { try { readPlate("P1") } catch(e) { 0 } }
-            say await(t)
+            fun measure(well: String): Double {
+                wait(1s)
+                if well == "C3" throw "no liquid in C3"
+                return 0.42
+            }
+            let tasks = ["A1", "B2", "C3"].map { w -> attempt { measure(w) } }
+            for t in tasks {
+                say try { await(t) } catch(e) { "failed" }
+            }
             let reading = try {
                 timeout(30s) { readPlate("P1") }
             } catch(e: TimeoutError) {
@@ -643,7 +745,7 @@ class ConcurrencyTest : FunSpec({
             }
             say steps
             """.trimIndent()
-        ) shouldBe listOf("stopped: [7:27] pump jammed", "2", "2", "nil", "lid closed", "3000")
+        ) shouldBe listOf("stopped: [7:27] pump jammed", "0.42", "0.42", "failed", "2", "nil", "lid closed", "3000")
     }
 
     // ------------------------------------------------------------------
@@ -686,7 +788,7 @@ class ConcurrencyTest : FunSpec({
 
     test("a host can turn concurrency off: the six names are then an error that says why") {
         val interp = Interpreter(KSRuntime(hostLang = false).withConcurrency(false))
-        for (use in listOf("wait(1h)", "async { 1 }", "await(3)", "scope { 1 }", "timeout(1s) { 1 }", "yield()")) {
+        for (use in listOf("wait(1h)", "async { 1 }", "attempt { 1 }", "await(3)", "scope { 1 }", "timeout(1s) { 1 }", "yield()")) {
             shouldThrow<RuntimeError> { interp.execute(use) }.message shouldContain "is not available here"
         }
         interp.concurrency.tasksStarted shouldBe 0
@@ -776,6 +878,154 @@ class ConcurrencyTest : FunSpec({
         interp.define("six", NativeFunction("six", 0) { _ -> interp.blocking { 6 } })
         interp.execute("six() * 7") shouldBe 42
         interp.concurrency.tasksStarted shouldBe 0
+    }
+
+    // ------------------------------------------------------------------
+    // The host seam for events: TaskDomain.submit
+    // ------------------------------------------------------------------
+
+    test("submit with no script running runs the code now, on the caller's thread") {
+        val r = interpreter()
+        r.interp.execute("var events = 0")
+        var ranOn: Thread? = null
+        r.interp.define("here", NativeFunction("here", 0) { _ -> ranOn = Thread.currentThread(); null })
+        r.interp.concurrency.submit(onError = { throw it }) { r.interp.execute("events += 1\nhere()") }
+        ranOn shouldBe Thread.currentThread()
+        r.interp.execute("events") shouldBe 1
+    }
+
+    test("submit while a script is waiting runs the code as one of its tasks, and may wait itself") {
+        val r = interpreter(virtual = false)
+        val scriptWaiting = CountDownLatch(1)
+        val handled = CountDownLatch(1)
+        r.interp.define("mark", NativeFunction("mark", 0) { _ -> scriptWaiting.countDown(); null })
+        r.interp.define("gate", NativeFunction("gate", 0) { _ ->
+            r.interp.blocking { handled.await(10, TimeUnit.SECONDS) }
+        })
+        var handlerThread: Thread? = null
+        r.interp.define("here", NativeFunction("here", 0) { _ -> handlerThread = Thread.currentThread(); null })
+        val poster = Thread {
+            scriptWaiting.await(10, TimeUnit.SECONDS)
+            // From another thread, as a bus would: it returns at once.
+            r.interp.concurrency.submit(onError = { throw it }) {
+                r.interp.execute("here()\nwait(5ms)\nreadings += 42\nsay \"handler done\"")
+                handled.countDown()
+            }
+        }
+        poster.start()
+        r.interp.execute(
+            """
+            var readings = []
+            mark()
+            say if gate() "script saw the event" else "script timed out"
+            say readings
+            """.trimIndent()
+        )
+        poster.join()
+        r.lines shouldBe listOf("handler done", "script saw the event", "[42]")
+        (handlerThread != null && handlerThread != Thread.currentThread()) shouldBe true
+    }
+
+    test("a script does not end before a submitted task has, and its failure goes to the host, not the script") {
+        val r = interpreter(virtual = false)
+        val started = CountDownLatch(1)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<String>()
+        r.interp.define("mark", NativeFunction("mark", 0) { _ -> started.countDown(); null })
+        val poster = Thread {
+            started.await(10, TimeUnit.SECONDS)
+            r.interp.concurrency.submit(onError = { errors.add(it.message ?: "") }) {
+                r.interp.execute("wait(30ms)\nsay \"slow handler done\"")
+            }
+            r.interp.concurrency.submit(onError = { errors.add(it.message ?: "") }) {
+                r.interp.execute("throw \"handler broke\"")
+            }
+        }
+        poster.start()
+        r.interp.execute("mark()\nwait(10ms)\nsay \"end of script\"")
+        poster.join()
+        r.lines shouldBe listOf("end of script", "slow handler done")
+        errors.size shouldBe 1
+        errors[0] shouldContain "handler broke"
+    }
+
+    test("submit that may not wait: code that returns at once runs; a wait or a new task is an error that says why") {
+        val r = interpreter()
+        val errors = ArrayList<String>()
+        r.interp.execute("var n = 0")
+        r.interp.concurrency.submit(mayWait = false, onError = { errors.add(it.message ?: "") }) { r.interp.execute("n += 1\nyield()") }
+        errors shouldBe emptyList()
+        for (code in listOf("wait(1s)", "async { 1 }", "await(attempt { wait(1s) })")) {
+            r.interp.concurrency.submit(mayWait = false, onError = { errors.add(it.message ?: "") }) { r.interp.execute(code) }
+        }
+        errors.size shouldBe 3
+        for (e in errors) e shouldContain "it must return at once"
+        r.interp.execute("n") shouldBe 1
+        r.interp.concurrency.liveTasks shouldBe 0
+    }
+
+    test("a script started while an event's own run is going waits for it, and is not refused") {
+        val r = interpreter(virtual = false)
+        r.interp.execute("var log = []")
+        val inEvent = CountDownLatch(1)
+        r.interp.define("mark", NativeFunction("mark", 0) { _ -> inEvent.countDown(); null })
+        val poster = Thread {
+            r.interp.concurrency.submit(onError = { throw it }) { r.interp.execute("mark()\nwait(30ms)\nlog += \"event\"") }
+        }
+        poster.start()
+        inEvent.await(10, TimeUnit.SECONDS) shouldBe true
+        r.interp.execute("log += \"script\"\nlog") shouldBe listOf("event", "script")
+        poster.join()
+    }
+
+    test("events from many threads at once all run, one at a time") {
+        val r = interpreter(virtual = false)
+        r.interp.execute("var handled = 0")
+        var inside = 0
+        var overlapped = false
+        r.interp.define("enter", NativeFunction("enter", 0) { _ -> if (++inside > 1) overlapped = true; null })
+        r.interp.define("leave", NativeFunction("leave", 0) { _ -> inside--; null })
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val threads = (1..8).map {
+            Thread {
+                repeat(50) {
+                    r.interp.concurrency.submit(onError = { errors.add(it) }) {
+                        r.interp.execute("enter()\nhandled += 1\nleave()\nwait(1ms)")
+                    }
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(30_000) }
+        // Queued tasks belong to whichever run they joined: wait for the last run to end.
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (r.interp.concurrency.describe().startsWith("script: not running").not() && System.nanoTime() < until) Thread.sleep(5)
+        errors shouldBe emptyList()
+        overlapped shouldBe false
+        r.interp.execute("handled") shouldBe 400
+    }
+
+    test("describe says what each task is doing") {
+        val r = interpreter(virtual = false)
+        var seen = ""
+        r.interp.define("look", NativeFunction("look", 0) { _ ->
+            seen = r.interp.concurrency.describe()
+            null
+        })
+        r.interp.execute(
+            """
+            var b = nil
+            let a = attempt { await(b) }
+            b = async { wait(1h) }
+            wait(10ms)
+            look()
+            b.cancel()
+            try { await(a) } catch(e) { nil }
+            """.trimIndent()
+        )
+        seen shouldContain "script: running"
+        seen shouldContain "task 1: awaiting task 2"
+        seen shouldContain "task 2: waiting for a time"
+        r.interp.concurrency.describe() shouldContain "script: not running"
     }
 
     test("a cancelled script ends with CancelledError, however the cancellation is timed") {

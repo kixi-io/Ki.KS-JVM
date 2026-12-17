@@ -164,12 +164,12 @@ data class KSRuntime(
     val scriptPath: java.nio.file.Path? = null,
 
     /**
-     * Whether a script may use concurrency: `async`, `await`, `wait`, `scope`,
-     * `timeout` and `yield` (see [io.kixi.ks.interp.TaskDomain]).
+     * Whether a script may use concurrency: `async`, `attempt`, `await`, `wait`,
+     * `scope`, `timeout` and `yield` (see [io.kixi.ks.interp.TaskDomain]).
      *
      * A host turns it off where code must give its value at once and must not
      * start threads or wait: a spreadsheet formula, say, which evaluates when a
-     * file is opened. With it off, using one of the six names is a
+     * file is opened. With it off, using one of those names is a
      * [RuntimeError] that says so; a script's own variable or function of that
      * name still works.
      *
