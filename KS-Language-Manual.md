@@ -2768,13 +2768,31 @@ let result = try {
 }
 ```
 
-To carry on after a failure, catch it inside the task:
+This is the rule for `async`: its tasks stand or fall together. Catching around `await` does not change it, because by then the failed task has already stopped its scope.
+
+### `attempt`: a task that may fail
+
+Start a task with `attempt` instead of `async` when its failure should not stop anything else. An attempt keeps its error until it is awaited: `await` throws it, and you catch it there.
 
 ```
-let t = async { try { readPlate("P1") } catch(e) { 0 } }
+fun measure(well: String): Double {
+    wait(1s)
+    if well == "C3" throw "no liquid in C3"
+    return 0.42
+}
+
+let tasks = ["A1", "B2", "C3"].map { w -> attempt { measure(w) } }
+for t in tasks {
+    say try { await(t) } catch(e) { "failed" }       // 0.42, 0.42, failed
+}
 ```
 
-Catching around `await` is too late. By then the failed task has already failed its scope.
+The other tasks run on whenever one fails, so the loop gets every result. An attempt that fails and that nobody awaits is not forgotten: its error is thrown when its scope ends.
+
+| Started with | When it fails |
+|---|---|
+| `async` | Its scope stops at once: the other tasks are cancelled and the scope fails with the error. Use it for work that must all succeed, and for a task that watches over the rest. |
+| `attempt` | Nothing else is touched. `await` throws the error; unawaited, the scope's end does. Use it for work where one failure is expected and handled. |
 
 ### `timeout`
 
@@ -2824,8 +2842,8 @@ for i in 1..1000000 {
 
 - **Deadlock.** If tasks wait for each other in a circle (a task that awaits itself, two that await each other), each gets a `DeadlockError` instead of waiting forever.
 - **Many tasks.** Up to 2,000 tasks may be running at once. For more work than that, start it in batches, each in a `scope`.
-- **Where tasks are not allowed.** A host can turn concurrency off where code must give its value at once: a RevGrid formula, for one. There, using one of the six functions is an error that says so.
-- **Names.** `async`, `await`, `wait`, `scope`, `timeout` and `yield` are built-in functions, not keywords. A variable or function of your own with one of these names hides the built-in.
+- **Where tasks are not allowed.** A host can turn concurrency off where code must give its value at once: a RevGrid formula, for one. There, using one of these functions is an error that says so.
+- **Names.** `async`, `attempt`, `await`, `wait`, `scope`, `timeout` and `yield` are built-in functions, not keywords. A variable or function of your own with one of these names hides the built-in.
 - **Loops.** Each turn of a `for` loop has its own loop variable, so a task or lambda made in the body keeps that turn's value.
 
 ---
