@@ -128,6 +128,13 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
     /** Current enum context for DPEC resolution (set during when subject evaluation). */
     internal var currentEnumContext: KSEnum? = null
 
+    /**
+     * The interpreter's tasks: KS's concurrency (`async`, `wait` and the rest;
+     * see [TaskDomain]). A script that starts no task runs on its caller's
+     * thread as before, and no thread is made for it.
+     */
+    internal val tasks = TaskDomain(this)
+
     // ========================================================================
     // Sub-evaluators (delegation pattern)
     // ========================================================================
@@ -186,17 +193,67 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
      * A program that starts with a crate line (`crate lab.assays`) is a crate
      * file: it holds declarations for scripts to `use` and is never run itself.
      *
+     * A script's top level is a scope for its tasks (see [TaskDomain]): this
+     * returns when every task the script started has ended, and throws the
+     * error of a task that failed.
+     *
      * @param program The AST program to execute
      * @return The result of the last evaluated node
      * @throws CrateError when [program] is a crate file
      */
     fun executeProgram(program: Program): Any? {
         (program.body.firstOrNull() as? CrateDecl)?.let { throw crateFileRunError(it) }
+        // A program run from inside a running one (by a task, or nested in the script's own run).
+        if (tasks.runningHere() != null) return runBody(program)
+        // The script itself: its top level is a scope, so it ends when its tasks have.
+        return tasks.rootRun { runBody(program) }
+    }
+
+    private fun runBody(program: Program): Any? {
         var result: Any? = null
         for (node in program.body) {
             result = evaluate(node)
         }
         return result
+    }
+
+    /**
+     * This interpreter's concurrency (see [TaskDomain]). For hosts and tests:
+     * `interp.concurrency.virtualTime = true` before running, and
+     * `interp.concurrency.cancelAll()` to stop a running script.
+     */
+    val concurrency: TaskDomain get() = tasks
+
+    /**
+     * Runs a host call that blocks (a device move, a network read, a
+     * `future.get()`) so that the script's other tasks run meanwhile. Use it
+     * in a [io.kixi.ks.NativeFunction] or a [io.kixi.ks.KSMembers] method that
+     * a script calls:
+     *
+     * ```kotlin
+     * interp.define("moveTo", NativeFunction("moveTo", 1) { args ->
+     *     interp.blocking { arm.moveTo(args[0]).get() }    // returns when the move is done
+     * })
+     * ```
+     *
+     * [block] runs on the calling task's own thread and must not touch the
+     * interpreter. If the task is cancelled while it runs, the thread is
+     * interrupted. Called with no script running, this just runs [block].
+     */
+    fun <T> blocking(block: () -> T): T {
+        val me = tasks.runningHere() ?: return block()
+        return tasks.blocking(me, block)
+    }
+
+    /**
+     * Runs [op] for the task that is running now. Called by the built-in
+     * concurrency functions. A call that comes straight from the host (no
+     * script running: a KS function called through [callFunction], say) gets
+     * a root task and scope for the length of the call.
+     */
+    internal inline fun <T> withTasks(crossinline op: (TaskDomain, KSTask) -> T): T {
+        val me = tasks.runningHere() ?: return tasks.rootRun { op(tasks, tasks.root) }
+        return op(tasks, me)
     }
 
     /**
@@ -1165,6 +1222,9 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
         // crate's code (a class's own property of that name, above, comes first)
         if (name == IS_MAIN) return fileScope == null
 
+        // The built-in concurrency functions: async, await, wait, scope, timeout, yield
+        TaskBuiltins.find(name)?.let { return it }
+
         // Try as a built-in type (String, Int, Bool, etc.)
         // Native type constructors take precedence over plain sentinels —
         // they provide both constructor calls and static member access.
@@ -1264,9 +1324,8 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
             else -> ops.toIterable(iterableValue, stmt.iterable.location)
         }
 
-        val loopEnv = environment.child("for")
         val previousEnv = environment
-        environment = loopEnv
+        val varName = stmt.variable ?: "it"
 
         var iterations = 0L
 
@@ -1279,13 +1338,13 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
                     )
                 }
                 iterations++
+                tasks.loopCheckpoint()
 
-                val varName = stmt.variable ?: "it"
-                if (iterations == 1L) {
-                    loopEnv.define(varName, item, mutable = true)
-                } else {
-                    loopEnv.assign(varName, item)
-                }
+                // A scope for each turn, so a lambda or a task made in the body keeps
+                // this turn's value: for w in wells { async { measure(w) } }
+                val turnEnv = previousEnv.child("for")
+                turnEnv.define(varName, item, mutable = true)
+                environment = turnEnv
 
                 try {
                     evaluate(stmt.body)
@@ -1313,6 +1372,7 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
                 )
             }
             iterations++
+            tasks.loopCheckpoint()
 
             try {
                 evaluate(stmt.body)

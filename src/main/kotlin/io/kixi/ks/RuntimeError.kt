@@ -522,3 +522,18 @@ internal fun formatValue(value: Any?): String {
         else -> value.toString()
     }
 }
+
+// ============================================================================
+// Concurrency Errors (see io.kixi.ks.interp.TaskDomain)
+// ============================================================================
+
+/** A `timeout(time) { ... }` block ran out of time. */
+class TimeoutError(message: String, location: SourceLocation? = null) :
+    RuntimeError(message, location, suggestion = "Give the block more time, or catch TimeoutError and carry on")
+
+/** `await` was given a task that was cancelled, or a script was cancelled by its host. */
+class CancelledError(message: String, location: SourceLocation? = null) : RuntimeError(message, location)
+
+/** Every task was waiting on another, with nothing left that could wake one. */
+class DeadlockError(message: String, location: SourceLocation? = null) :
+    RuntimeError(message, location, suggestion = "Look for a task that awaits itself, or two tasks that await each other")
