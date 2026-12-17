@@ -44,8 +44,9 @@ KS is part of the **Ki ecosystem**, which includes Ki.Core-JVM (types, units, qu
 32. [Lang Blocks (Embedded DSLs)](#32-lang-blocks-embedded-dsls)
 33. [Null Safety](#33-null-safety)
 34. [The REPL](#34-the-repl)
-35. [Appendix: Operator Precedence](#appendix-operator-precedence)
-36. [Appendix: Built-in Methods Reference](#appendix-built-in-methods-reference)
+35. [Concurrency](#35-concurrency)
+36. [Appendix: Operator Precedence](#appendix-operator-precedence)
+37. [Appendix: Built-in Methods Reference](#appendix-built-in-methods-reference)
 
 ---
 
@@ -2682,6 +2683,149 @@ ks> square(x)
 ks> [1, 2, 3].map { it * 10 }
 [10, 20, 30]
 ```
+
+---
+
+## 35. Concurrency
+
+A script can do several things at once: wait for two instruments, read a plate while a timer runs. Each of those things is a **task**.
+
+Tasks take turns. Only one task runs at any moment, and a task gives up its turn only where it waits. So tasks can share a script's variables with no locks, and `count = count + 1` is always safe. Tasks are for waiting on several things at once; they do not make computing faster.
+
+### `async` and `await`
+
+`async { ... }` starts a task and goes straight on. `await(task)` waits for the task and gives its value.
+
+```
+fun readPlate(name: String): Int {
+    wait(2s)                             // stands in for a slow instrument
+    return name.length
+}
+
+let a = async { readPlate("P1") }
+let b = async { readPlate("Plate2") }
+say await(a) + await(b)                  // 8, after 2 seconds rather than 4
+```
+
+`await` also takes a list of tasks and gives the list of their values, in the list's order:
+
+```
+let wells = ["A1", "A2", "A3"]
+let readings = await(wells.map { w -> async { readPlate(w) } })
+say readings                             // [2, 2, 2]
+```
+
+A task first runs when the task that started it next waits. Tasks that are ready run in the order they became ready, so a script behaves the same way on every run.
+
+Any function may wait: there is no special kind of function for it, and a function that waits is called like any other.
+
+### `wait`
+
+`wait(time)` makes the task wait, and lets the others run. It takes a time quantity:
+
+```
+wait(500ms)
+wait(2s)
+wait(5min)
+```
+
+### Scopes: when tasks end
+
+A script ends only when every task it started has ended, awaited or not:
+
+```
+async { wait(1s); say "task done" }
+say "last line"                          // last line, then task done
+```
+
+`scope { ... }` does the same for a block: it runs the block, waits for every task started in it, and gives the block's value.
+
+```
+var done = 0
+scope {
+    for w in ["A1", "A2", "A3"] {
+        async { wait(1s); done += 1 }
+    }
+}
+say done                                 // 3: the scope waited for all three
+```
+
+A task's own body is a scope too: a task ends when the tasks it started have ended.
+
+### When a task fails
+
+A task that ends with an error cancels the other tasks of its scope, and the scope fails with that error. Nothing is left running, and no error is lost.
+
+```
+let result = try {
+    scope {
+        async { wait(1s); throw "pump jammed" }
+        async { wait(1h); say "never said" }     // cancelled after 1 second
+        "never returned"
+    }
+} catch(e) {
+    "stopped: $e"
+}
+```
+
+To carry on after a failure, catch it inside the task:
+
+```
+let t = async { try { readPlate("P1") } catch(e) { 0 } }
+```
+
+Catching around `await` is too late. By then the failed task has already failed its scope.
+
+### `timeout`
+
+`timeout(time) { ... }` is a scope with a time limit. In time, it gives the block's value. Out of time, it cancels what the block started and throws a `TimeoutError`:
+
+```
+let reading = try {
+    timeout(30s) { readPlate("P1") }
+} catch(e: TimeoutError) {
+    nil
+}
+```
+
+### Cancelling
+
+`task.cancel()` asks a task, and every task it started, to stop. The task stops where it next waits, or at the next turn of a `for` or `while` loop. Its `finally` blocks run. Its `catch` blocks do not see the cancellation.
+
+```
+let t = async {
+    try { wait(1h) } finally { say "lid closed" }
+}
+wait(1s)
+t.cancel()                               // lid closed
+```
+
+Awaiting a cancelled task throws a `CancelledError`.
+
+| Task member | Gives |
+|---|---|
+| `cancel()` | Asks the task to stop |
+| `isDone` | True once the task has ended, however it ended |
+| `isCancelled` | True once the task has been asked to stop |
+| `isFailed` | True when the task ended with an error |
+
+### `yield`
+
+A task that computes for a long time without waiting keeps its turn. `yield()` lets the tasks that are ready run, then carries on:
+
+```
+for i in 1..1000000 {
+    step(i)
+    if i % 1000 == 0 { yield() }
+}
+```
+
+### Things to know
+
+- **Deadlock.** If tasks wait for each other in a circle (a task that awaits itself, two that await each other), each gets a `DeadlockError` instead of waiting forever.
+- **Many tasks.** Up to 2,000 tasks may be running at once. For more work than that, start it in batches, each in a `scope`.
+- **Names.** `async`, `await`, `wait`, `scope`, `timeout` and `yield` are built-in functions, not keywords. A variable or function of your own with one of these names hides the built-in.
+- **Loops.** Each turn of a `for` loop has its own loop variable, so a task or lambda made in the body keeps that turn's value.
 
 ---
 

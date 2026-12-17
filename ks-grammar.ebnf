@@ -59,7 +59,11 @@ program
    when used (its code runs once; isMain, an identifier, tells the two apart).
    `crate` is a soft keyword: an identifier everywhere else. The dots are written
    without spaces around them, and a segment after the first may be a keyword, as
-   in a `use` path. *)
+   in a `use` path.
+
+   Concurrency adds no grammar: async, await, wait, scope, timeout and yield are
+   built-in functions, called as any function is (async { ... } is a call with a
+   trailing lambda), and a script's own name hides one. *)
 crateLine
     = 'crate' IDENTIFIER { '.' IDENTIFIER }
     ;
