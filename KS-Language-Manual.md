@@ -2824,6 +2824,7 @@ for i in 1..1000000 {
 
 - **Deadlock.** If tasks wait for each other in a circle (a task that awaits itself, two that await each other), each gets a `DeadlockError` instead of waiting forever.
 - **Many tasks.** Up to 2,000 tasks may be running at once. For more work than that, start it in batches, each in a `scope`.
+- **Where tasks are not allowed.** A host can turn concurrency off where code must give its value at once: a RevGrid formula, for one. There, using one of the six functions is an error that says so.
 - **Names.** `async`, `await`, `wait`, `scope`, `timeout` and `yield` are built-in functions, not keywords. A variable or function of your own with one of these names hides the built-in.
 - **Loops.** Each turn of a `for` loop has its own loop variable, so a task or lambda made in the body keeps that turn's value.
 
