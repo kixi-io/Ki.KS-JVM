@@ -161,7 +161,21 @@ data class KSRuntime(
      * val runtime = KSRuntime(crateRoots = listOf(scriptsFolder), scriptPath = scriptFile)
      * ```
      */
-    val scriptPath: java.nio.file.Path? = null
+    val scriptPath: java.nio.file.Path? = null,
+
+    /**
+     * Whether a script may use concurrency: `async`, `await`, `wait`, `scope`,
+     * `timeout` and `yield` (see [io.kixi.ks.interp.TaskDomain]).
+     *
+     * A host turns it off where code must give its value at once and must not
+     * start threads or wait: a spreadsheet formula, say, which evaluates when a
+     * file is opened. With it off, using one of the six names is a
+     * [RuntimeError] that says so; a script's own variable or function of that
+     * name still works.
+     *
+     * Default: `true`
+     */
+    val concurrency: Boolean = true
 ) {
     companion object {
         /**
@@ -302,6 +316,9 @@ data class KSRuntime(
     fun withColorOutput(enabled: Boolean) = copy(colorOutput = enabled)
     fun withMaxRecursion(depth: Int) = copy(maxRecursionDepth = depth)
     fun withMaxIterations(iterations: Long) = copy(maxLoopIterations = iterations)
+
+    /** This runtime with concurrency (`async`, `wait` and the rest) allowed or not. */
+    fun withConcurrency(enabled: Boolean) = copy(concurrency = enabled)
 
     /** This runtime with [roots] as its [crateRoots]. */
     fun withCrateRoots(vararg roots: java.nio.file.Path) = copy(crateRoots = roots.toList())

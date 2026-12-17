@@ -1223,7 +1223,13 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
         if (name == IS_MAIN) return fileScope == null
 
         // The built-in concurrency functions: async, await, wait, scope, timeout, yield
-        TaskBuiltins.find(name)?.let { return it }
+        TaskBuiltins.find(name)?.let {
+            if (runtime.concurrency) return it
+            throw RuntimeError(
+                "$name is not available here: this code must give its value at once, so it cannot wait or start tasks",
+                expr.location
+            )
+        }
 
         // Try as a built-in type (String, Int, Bool, etc.)
         // Native type constructors take precedence over plain sentinels —

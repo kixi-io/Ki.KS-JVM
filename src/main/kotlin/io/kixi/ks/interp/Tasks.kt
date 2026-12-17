@@ -225,6 +225,9 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
     /** True from when a script's run begins until its tasks have all ended. */
     @Volatile private var rootActive = false
 
+    /** A [cancelAll] that came before the script it is for had started. */
+    private var cancelNext = false
+
     // ------------------------------------------------------------------
     // The root task
     // ------------------------------------------------------------------
@@ -238,6 +241,7 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
         var result: T? = null
         var failure: Throwable? = null
         try {
+            checkpoint(root)        // cancelled before it started (cancelAll(orNext = true))
             result = body()
         } catch (t: Throwable) {
             failure = t
@@ -271,8 +275,9 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
         if (rootActive || current != null) throw busy()
         rootActive = true
         root.thread = Thread.currentThread()
-        root.cancelled = false
-        root.signalled = false
+        root.cancelled = cancelNext
+        root.signalled = cancelNext
+        cancelNext = false
         root.pendingError = null
         root.inJoin = false
         root.awaiting = null
@@ -505,8 +510,15 @@ class TaskDomain internal constructor(private val interp: Interpreter) {
      * Stops the script that is running: cancels its own task and every task
      * it started. `finally` blocks run, and [Interpreter.execute] throws
      * [CancelledError]. For a host's Stop button; callable from any thread.
+     *
+     * With no script running this does nothing, unless [orNext] is true: then
+     * the next script to start is cancelled as it starts. A host whose Stop
+     * can arrive while a run is still starting passes true, so that the stop
+     * is never lost between the two.
      */
-    fun cancelAll() = cancel(root)
+    fun cancelAll(orNext: Boolean = false) = lock.withLock {
+        if (rootActive) cancelLocked(root) else if (orNext) cancelNext = true
+    }
 
     /** Asks [task] and every task it started to stop. Callable from any thread. */
     internal fun cancel(task: KSTask) = lock.withLock { cancelLocked(task) }

@@ -684,6 +684,16 @@ class ConcurrencyTest : FunSpec({
         r.interp.execute("1 + 1") shouldBe 2
     }
 
+    test("a host can turn concurrency off: the six names are then an error that says why") {
+        val interp = Interpreter(KSRuntime(hostLang = false).withConcurrency(false))
+        for (use in listOf("wait(1h)", "async { 1 }", "await(3)", "scope { 1 }", "timeout(1s) { 1 }", "yield()")) {
+            shouldThrow<RuntimeError> { interp.execute(use) }.message shouldContain "is not available here"
+        }
+        interp.concurrency.tasksStarted shouldBe 0
+        // Everything else runs as before, and a script's own name is still its own.
+        interp.execute("fun wait(n: Int) = n + 1\nwait(1)") shouldBe 2
+    }
+
     test("an interpreter runs script after script, each with its own tasks") {
         val r = interpreter()
         r.interp.execute("var total = 0\nasync { wait(1s); total = total + 1 }")
@@ -783,6 +793,16 @@ class ConcurrencyTest : FunSpec({
             shouldThrow<CancelledError> { r.interp.execute("mark()\nwait(1h)") }
             canceller.join()
         }
+    }
+
+    test("cancelAll before a script starts does nothing, or with orNext stops the next one at its start") {
+        val r = interpreter()
+        r.interp.concurrency.cancelAll()
+        r.interp.execute("say 1")
+        r.interp.concurrency.cancelAll(orNext = true)
+        shouldThrow<CancelledError> { r.interp.execute("say 2") }
+        r.interp.execute("say 3")       // only the next one
+        r.lines shouldBe listOf("1", "3")
     }
 
     test("a timeout by the real clock is never lost, however it is timed") {
