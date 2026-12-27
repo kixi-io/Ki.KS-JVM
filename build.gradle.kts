@@ -2,10 +2,10 @@
 
 plugins {
     `java-library`
-    kotlin("jvm") version "2.3.0"
+    kotlin("jvm") version "2.3.20"
     `maven-publish`
     application  // Just the plugin ID here - nothing else!
-    id("org.jetbrains.dokka") version "2.1.0"
+    id("org.jetbrains.dokka") version "2.3.1"
     signing
 }
 
@@ -94,7 +94,7 @@ tasks.named<JavaExec>("run") {
 // Documentation (Dokka 2.1.0 — v2 API)
 // ============================================================================
 
-val dokkaJavadocJar by tasks.registering(Jar::class) {
+val dokkaJavadocJar = tasks.register<Jar>("dokkaJavadocJar") {
     dependsOn(tasks.named("dokkaGenerate"))
     from(layout.buildDirectory.dir("dokka/html"))
     archiveClassifier.set("javadoc")
@@ -161,7 +161,7 @@ tasks.register<Jar>("runtimeJar") {
 
 // A declared task output ensures version-only changes invalidate resources and archives.
 val generatedVersionDir = layout.buildDirectory.dir("generated/ks-version")
-val generateKsVersion by tasks.registering {
+val generateKsVersion = tasks.register("generateKsVersion") {
     val runtimeVersion = project.version.toString()
     inputs.property("ksVersion", runtimeVersion)
     outputs.dir(generatedVersionDir)
