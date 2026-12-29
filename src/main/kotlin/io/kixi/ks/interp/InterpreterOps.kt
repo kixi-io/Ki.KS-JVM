@@ -254,6 +254,8 @@ class InterpreterOps(internal val interp: Interpreter) {
         }
     }
 
+    private fun isWholeNumber(value: Any?): Boolean = value is Int || value is Long || value is Short || value is Byte
+
     internal fun numericOp(left: Any?, right: Any?, op: String): Any {
         if (left is Dec || right is Dec) {
             val l = toBigDecimal(left)
@@ -281,7 +283,8 @@ class InterpreterOps(internal val interp: Interpreter) {
                 if (right == 0) throw DivisionByZeroError()
                 return left / right  // Kotlin Int / Int truncates toward zero
             }
-            if (left is Long || right is Long) {
+            // Only when both are whole numbers: 7L / 2.0 is 3.5
+            if (isWholeNumber(left) && isWholeNumber(right) && (left is Long || right is Long)) {
                 val a = (left as Number).toLong()
                 val b = (right as Number).toLong()
                 if (b == 0L) throw DivisionByZeroError()
@@ -1174,7 +1177,7 @@ class InterpreterOps(internal val interp: Interpreter) {
         // Unit conversion: `quantity as unitSymbol` → convertTo
         // e.g. (10cm + 4mm) as cm → 10.4cm
         // IncompatibleUnitsException propagates naturally for mismatched
-        // dimensions (e.g. 5cm as kg)
+        // dimensions (e.g. 5cm as kg); a script's `try` sees it as a TypeError
         if (value is Quantity<*>) {
             val targetUnit = KiUnit.getStandaloneUnit(type.name)
             if (targetUnit != null) {
@@ -2431,6 +2434,49 @@ class InterpreterOps(internal val interp: Interpreter) {
                 }
                 null
             }
+            // Higher-order functions: cells are visited row by row, left to right
+            "map" -> NativeCallable("map") { args, loc ->
+                val fn = gridFunction("map", args, loc ?: location)
+                mapGrid(grid) { _, _, value -> fn(listOf(value)) }
+            }
+            "mapIndexed" -> NativeCallable("mapIndexed") { args, loc ->
+                val fn = gridFunction("mapIndexed", args, loc ?: location)
+                mapGrid(grid) { x, y, value -> fn(listOf(x, y, value)) }
+            }
+            "forEach" -> NativeCallable("forEach") { args, loc ->
+                val fn = gridFunction("forEach", args, loc ?: location)
+                grid.forEach { fn(listOf(it)) }
+                null
+            }
+            "forEachIndexed" -> NativeCallable("forEachIndexed") { args, loc ->
+                val fn = gridFunction("forEachIndexed", args, loc ?: location)
+                grid.forEachIndexed { x, y, value -> fn(listOf(x, y, value)) }
+                null
+            }
+            "find" -> NativeCallable("find") { args, loc ->
+                val fn = gridFunction("find", args, loc ?: location)
+                grid.find { isTruthy(fn(listOf(it))) }
+            }
+            "findAll" -> NativeCallable("findAll") { args, loc ->
+                val fn = gridFunction("findAll", args, loc ?: location)
+                grid.findAll { isTruthy(fn(listOf(it))) }
+            }
+            "count" -> NativeCallable("count") { args, loc ->
+                val fn = gridFunction("count", args, loc ?: location)
+                grid.count { isTruthy(fn(listOf(it))) }
+            }
+            "any" -> NativeCallable("any") { args, loc ->
+                val fn = gridFunction("any", args, loc ?: location)
+                grid.any { isTruthy(fn(listOf(it))) }
+            }
+            "all" -> NativeCallable("all") { args, loc ->
+                val fn = gridFunction("all", args, loc ?: location)
+                grid.all { isTruthy(fn(listOf(it))) }
+            }
+            "none" -> NativeCallable("none") { args, loc ->
+                val fn = gridFunction("none", args, loc ?: location)
+                grid.none { isTruthy(fn(listOf(it))) }
+            }
             "subgrid" -> NativeCallable("subgrid") { args, loc ->
                 if (args.size != 4) throw RuntimeError("subgrid() requires 4 arguments (startX, startY, width, height)", loc)
                 val sx = toInt(args[0]!!, loc)
@@ -2442,6 +2488,25 @@ class InterpreterOps(internal val interp: Interpreter) {
 
             else -> throw MemberNotFoundError(member, "Grid", location)
         }
+    }
+
+    /** The function a grid method was given (`g.map { it * 2 }`), ready to call with a cell's values. */
+    private fun gridFunction(method: String, args: List<Any?>, location: SourceLocation?): (List<Any?>) -> Any? {
+        if (args.isEmpty()) throw RuntimeError("$method() requires a function argument", location)
+        val fn = args[0] as? Callable ?: throw TypeError("$method() argument must be a function", location)
+        return { values -> fn.call(interp, values, location) }
+    }
+
+    /**
+     * A new grid of what [transform] gives for each cell. The result of an untyped
+     * grid is untyped; that of a typed grid takes the type its new cells share, or
+     * none when they are of several types.
+     */
+    private fun mapGrid(grid: Grid<*>, transform: (x: Int, y: Int, value: Any?) -> Any?): Grid<Any?> {
+        val mapped = grid.mapIndexed<Any?> { x, y, value -> transform(x, y, value) }
+        val type = if (grid.elementType == null) null
+            else mapped.data.asSequence().filterNotNull().map { it.javaClass as Class<*> }.distinct().singleOrNull()
+        return Grid(grid.width, grid.height, mapped.data, type, mapped.elementNullable)
     }
 
     // ========================================================================

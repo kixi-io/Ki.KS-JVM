@@ -155,3 +155,14 @@ class BoundMethod(
 
     override fun toString(): String = "<bound method ${method.name} of ${receiver.klass.name}>"
 }
+/** A method added to a built-in type (`extend String { ... }`), bound to the value it was reached through. */
+class ExtensionBoundMethod(
+    val receiver: Any,
+    val method: KSFunction
+) : Callable {
+
+    override fun call(interpreter: Interpreter, arguments: List<Any?>, location: SourceLocation?): Any? =
+        interpreter.callExtension(receiver, method, arguments, location)
+
+    override fun toString(): String = "<extension method ${method.name}>"
+}

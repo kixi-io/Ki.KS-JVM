@@ -330,7 +330,7 @@ class Lexer(private val source: String) {
 
             // --- Identifiers and Keywords ---
             else -> {
-                if (isAlpha(c)) {
+                if (isAlpha(c) || (c == '°' && tokens.lastOrNull()?.type == TokenType.AS)) {
                     scanIdentifier()
                 } else {
                     error("Unexpected character '${c}'")
@@ -1405,9 +1405,13 @@ class Lexer(private val source: String) {
      * Scans an identifier or keyword.
      * Identifiers start with a letter or underscore, followed by letters, digits, underscores.
      * If the identifier matches a keyword, the keyword token type is used.
+     *
+     * After `as` the name may be a unit, which can also start with `°` and hold `²` or
+     * `³`: `20°C as °F`, `5m² as cm²`.
      */
     private fun scanIdentifier() {
-        while (isAlphaNumeric(peek())) advance()
+        val afterAs = tokens.lastOrNull()?.type == TokenType.AS
+        while (isAlphaNumeric(peek()) || (afterAs && (peek() == '²' || peek() == '³'))) advance()
 
         // Check for naked URL: identifier followed by ://
         // e.g., http://example.com, https://foo.bar/path

@@ -241,7 +241,8 @@ let json = `{"key": "value"}`
 let sum = 10 + 3             // 13
 let diff = 10 - 3            // 7
 let prod = 10 * 3            // 30
-let quot = 10 / 3            // 3 (integer division)
+let quot = 10 / 3            // 3 (integer division: both are whole numbers)
+let part = 7L / 2.0          // 3.5 (a Float, Double or Dec on either side keeps the decimals)
 let rem = 10 % 3             // 1
 let power = 2 ** 10          // 1024
 ```
@@ -1192,7 +1193,9 @@ let dist = 10cm + 4mm
 let result = dist as cm          // convert to centimeters
 
 let temp = 100°C
-let fahrenheit = temp as K       // convert to Kelvin
+let kelvin = temp as K           // convert to Kelvin
+let fahrenheit = temp as °F      // 212°F
+let small = 5m² as cm²           // 50000cm²
 ```
 
 ### Unit Composition with `⚭`
@@ -1378,6 +1381,7 @@ say g.elementNullable            // false
 let g = .grid { 1 2 3; 4 5 6 }
 
 let doubled = g.map { it * 2 }  // new grid: 2 4 6; 8 10 12
+let summed = g.mapIndexed { x, y, v -> v + x + y }  // new grid: 1 3 5; 5 7 9
 let transposed = g.transpose()  // 2×3 grid: 1 4; 2 5; 3 6
 let cloned = g.copy()           // independent deep copy
 ```
@@ -1406,6 +1410,9 @@ g.any { it == 5 }               // true
 g.all { it > 0 }                // true
 g.none { it > 100 }             // true
 ```
+
+A pair's parts are `first` and `second`: `g.find { it > 5 }.second` is 6. `find`
+gives nil when no cell matches.
 
 **Mutation:**
 
@@ -2183,7 +2190,16 @@ try {
 }
 ```
 
+Errors from the libraries KS uses are caught the same way. Units that don't fit
+together give a `TypeError`:
+
+```
+let total = try { 10cm + 5kg } catch(e: TypeError) { 0cm }    // 0cm
+```
+
 ### throw
+
+`KSException` is the error to throw for a problem your script finds itself. Catch it by name with `catch(e: KSException)`, or with any untyped `catch`.
 
 ```
 fun divide(a: Int, b: Int): Int {
@@ -2409,7 +2425,7 @@ As in Kotlin, `obj[index]` on a host (JVM) object calls its public `get(index)` 
 
 ## 29. Type Extensions (`extend`)
 
-Extensions add methods or traits to existing types without modifying them.
+Extensions add methods to existing types without modifying them.
 
 ### Method Extension
 
@@ -2425,12 +2441,26 @@ say "racecar".isPalindrome()     // true
 say "hello".isPalindrome()       // false
 ```
 
+This works for your own classes and structs and for the built-in types: `String`, `Int`, `List`, `Quantity`, `Grid` and the rest. Name the type alone, without type arguments (`extend List`, not `extend List<Int>`). An added method is used before a built-in one of the same name.
+
 ### Trait Extension
 
-Adopt a trait for an existing type:
+Add methods to a trait, for every type that implements it:
 
 ```
-extend trait Comparable
+trait Named {
+    fun name(): String
+}
+
+extend trait Named {
+    fun greeting(): String = "Hello, " + name()
+}
+
+struct Dog(let title: String): Named {
+    fun name(): String = title
+}
+
+say Dog("Rex").greeting()        // Hello, Rex
 ```
 
 ---
@@ -2978,6 +3008,7 @@ From lowest to highest precedence:
 | `.transpose()` | Transposed copy |
 | `.copy()` | Deep copy |
 | `.map { }` | Transform all cells |
+| `.mapIndexed { x, y, v -> }` | Transform with coordinates |
 | `.forEach { }` | Iterate cells |
 | `.forEachIndexed { x, y, v -> }` | Iterate with coordinates |
 | `.find { }` | First matching (Coordinate, value) |

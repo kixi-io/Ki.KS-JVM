@@ -709,7 +709,8 @@ class TypeDeclarationEvaluator(internal val interp: Interpreter) {
      * Applies `extend Type { ... }` (or `extend trait Name { ... }`): adds the
      * methods to the class, struct or trait the name stands for where the `extend`
      * is written ([Interpreter.lookupType]), so a crate type imported by a script
-     * can be extended too.
+     * can be extended too. The name of a built-in type (`extend String { ... }`)
+     * adds the methods to that type's values, for this interpreter only.
      */
     internal fun evaluateExtendDecl(decl: ExtendDecl): Any? {
         val targetName = decl.target.name
@@ -739,18 +740,26 @@ class TypeDeclarationEvaluator(internal val interp: Interpreter) {
             val ksClass = target as? KSClass
             val ksStruct = target as? KSStruct
 
-            if (ksClass == null && ksStruct == null) {
+            val builtin = target == null && interp.isExtensibleBuiltin(targetName)
+
+            if (ksClass == null && ksStruct == null && !builtin) {
                 throw RuntimeError("Cannot extend unknown type '$targetName'", decl.location)
+            }
+            if (builtin && (decl.target.typeArgs.isNotEmpty() || decl.target.nullable)) {
+                throw RuntimeError(
+                    "Extend the type itself: extend $targetName { ... }, without type arguments or '?'",
+                    decl.location
+                )
             }
 
             for (member in decl.members) {
                 when (member) {
                     is FunDecl -> {
                         val fn = KSFunction(member, interp.environment)
-                        if (ksClass != null) {
-                            ksClass.addMethod(member.name, fn)
-                        } else {
-                            ksStruct!!.addMethod(member.name, fn)
+                        when {
+                            ksClass != null -> ksClass.addMethod(member.name, fn)
+                            ksStruct != null -> ksStruct.addMethod(member.name, fn)
+                            else -> interp.addExtension(targetName, fn)
                         }
                     }
                     is VarDecl -> throw RuntimeError(
