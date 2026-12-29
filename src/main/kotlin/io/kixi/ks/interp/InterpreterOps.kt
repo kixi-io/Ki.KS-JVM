@@ -227,6 +227,14 @@ class InterpreterOps(internal val interp: Interpreter) {
     }
 
     internal fun power(left: Any?, right: Any?): Any {
+        // Whole numbers keep every digit while the result fits a Long
+        if (isIntOrLong(left) && right is Int && right >= 0) {
+            wholeNumberPower((left as Number).toLong(), right)?.let {
+                return if (left is Int && it in Int.MIN_VALUE..Int.MAX_VALUE) it.toInt() else it
+            }
+            return Math.pow(toDouble(left), right.toDouble())
+        }
+
         val base = toDouble(left)
         val exp = toDouble(right)
         val result = Math.pow(base, exp)
@@ -238,6 +246,23 @@ class InterpreterOps(internal val interp: Interpreter) {
             return result.toLong()
         }
         return result
+    }
+
+    /** [base] to the power [exponent], or null when it is too large for a Long. */
+    private fun wholeNumberPower(base: Long, exponent: Int): Long? {
+        var result = 1L
+        var square = base
+        var left = exponent
+        try {
+            while (true) {
+                if (left and 1 == 1) result = Math.multiplyExact(result, square)
+                left = left shr 1
+                if (left == 0) return result
+                square = Math.multiplyExact(square, square)
+            }
+        } catch (_: ArithmeticException) {
+            return null
+        }
     }
 
     internal fun negate(value: Any?): Any {
@@ -252,6 +277,31 @@ class InterpreterOps(internal val interp: Interpreter) {
             is Dec -> value.negate()
             else -> -toDouble(value)
         }
+    }
+
+    private fun isIntOrLong(value: Any?): Boolean = value is Int || value is Long
+
+    /**
+     * `+`, `-`, `*` or `%` on Ints and Longs, computed as Longs so every digit is kept
+     * (a Double holds only the first 15 or 16). Two Ints give an Int when it fits, else
+     * a Long. Null when the result is too large for a Long, or for `% 0`: those are
+     * computed as Doubles.
+     */
+    private fun wholeNumberOp(left: Number, right: Number, op: String): Any? {
+        val a = left.toLong()
+        val b = right.toLong()
+        val result = try {
+            when (op) {
+                "add" -> Math.addExact(a, b)
+                "subtract" -> Math.subtractExact(a, b)
+                "multiply" -> Math.multiplyExact(a, b)
+                "modulo" -> if (b == 0L) return null else a % b
+                else -> return null
+            }
+        } catch (_: ArithmeticException) {
+            return null
+        }
+        return if (left is Int && right is Int && result in Int.MIN_VALUE..Int.MAX_VALUE) result.toInt() else result
     }
 
     private fun isWholeNumber(value: Any?): Boolean = value is Int || value is Long || value is Short || value is Byte
@@ -276,6 +326,8 @@ class InterpreterOps(internal val interp: Interpreter) {
                 else -> throw RuntimeError("Unknown operation: $op")
             }
         }
+
+        if (isIntOrLong(left) && isIntOrLong(right)) wholeNumberOp(left as Number, right as Number, op)?.let { return it }
 
         // Integer division should truncate (like Kotlin, Java, Python //)
         if (op == "divide") {
@@ -311,18 +363,10 @@ class InterpreterOps(internal val interp: Interpreter) {
         return when {
             left is Double || right is Double -> result
             left is Float || right is Float -> result.toFloat()
+            // Two whole numbers get here only when the result is too large for a Long, or for % 0
+            isIntOrLong(left) && isIntOrLong(right) -> result
             left is Long || right is Long -> {
                 if (result == result.toLong().toDouble()) result.toLong() else result
-            }
-            left is Int && right is Int -> {
-                if (result == result.toInt().toDouble() &&
-                    result >= Int.MIN_VALUE && result <= Int.MAX_VALUE) {
-                    result.toInt()
-                } else if (result == result.toLong().toDouble()) {
-                    result.toLong()
-                } else {
-                    result
-                }
             }
             else -> result
         }
@@ -482,6 +526,7 @@ class InterpreterOps(internal val interp: Interpreter) {
         if (left is io.kixi.Vector<*> && right is io.kixi.Vector<*>) return left.compareTo(right)
         // Type bag values order by their type's sort key, as KQ and RevDB's indexes order them.
         if (left !is Number || right !is Number) bagCompare(left, right)?.let { return it }
+        if (isIntOrLong(left) && isIntOrLong(right)) return (left as Number).toLong().compareTo((right as Number).toLong())
         return toDouble(left).compareTo(toDouble(right))
     }
 
@@ -490,6 +535,7 @@ class InterpreterOps(internal val interp: Interpreter) {
         if (left == null || right == null) return false
 
         if (left is Number && right is Number) {
+            if (isIntOrLong(left) && isIntOrLong(right)) return left.toLong() == right.toLong()
             return left.toDouble() == right.toDouble()
         }
 

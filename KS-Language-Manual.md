@@ -247,6 +247,8 @@ let rem = 10 % 3             // 1
 let power = 2 ** 10          // 1024
 ```
 
+Whole-number results are exact up to the largest Long, 9223372036854775807. A result past that is a Double, which keeps about 16 digits; use `Dec` for more.
+
 Exponentiation is right-associative: `2**3**2` evaluates as `2**(3**2)` = 512.
 
 ### Comparison
