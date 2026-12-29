@@ -45,6 +45,7 @@ import io.kixi.KiError
  *         ├── OverflowError
  *         ├── NonExhaustiveWhenError
  *         ├── InvalidPatternError
+ *         ├── KSException         (made by scripts)
  *         └── InternalError
  *
  * RuntimeException (control flow signals — not user-facing)
@@ -82,6 +83,17 @@ class ThrownValue(
     location: SourceLocation? = null
 ) : RuntimeError(text, location)
 
+/**
+ * The exception a script makes to report a problem of its own:
+ * `throw KSException("The plate is empty")`. Catch it by name
+ * (`catch(e: KSException)`) or with any untyped clause.
+ */
+class KSException(
+    message: String,
+    location: SourceLocation? = null,
+    cause: Throwable? = null
+) : RuntimeError(message, location, cause)
+
 // ============================================================================
 // Type Errors
 // ============================================================================
@@ -97,8 +109,9 @@ class ThrownValue(
 class TypeError(
     message: String,
     location: SourceLocation? = null,
-    suggestion: String? = null
-) : RuntimeError(message, location, suggestion = suggestion)
+    suggestion: String? = null,
+    cause: Throwable? = null
+) : RuntimeError(message, location, cause, suggestion)
 
 /**
  * Thrown when a cast fails.

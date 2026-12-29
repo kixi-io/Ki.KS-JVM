@@ -299,8 +299,8 @@ internal class KSTypeModel(
         is KSTraitType  -> ksTraitMembers(type.trait)
         is KSEnumType   -> ksEnumMembers(type.enum)
         is JvmType      -> jvmMembers(type.name, type.proxy.clazz)
-        is BuiltinType  -> builtinMembers(type.name)
-        is NativeType   -> emptyList() // native member enumeration: slice 2+
+        is BuiltinType  -> builtinMembers(type.name) + addedMembers(type.name)
+        is NativeType   -> addedMembers(type.name) // native member enumeration: slice 2+
     }
 
     override fun topLevelCallables(): List<MemberItem> {
@@ -666,6 +666,10 @@ internal class KSTypeModel(
     }
 
     // ── Builtin sentinels: parsed from JVMMembersFormatter's curated blob ─
+
+    /** The methods the buffer adds to a built-in type (`extend String { … }`). */
+    private fun addedMembers(typeName: String): List<MemberItem> =
+        buildList { collectExtensionMembers(typeName, mutableSetOf(), this) }
 
     private fun builtinMembers(typeName: String): List<MemberItem> {
         // Single source of truth: JVMMembersFormatter's curated member blob,

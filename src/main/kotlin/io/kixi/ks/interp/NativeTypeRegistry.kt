@@ -4,6 +4,7 @@ import io.kixi.*
 import io.kixi.kd.KD
 import io.kixi.kd.Tag
 import io.kixi.ks.Callable
+import io.kixi.ks.KSException
 import io.kixi.ks.MemberNotFoundError
 import io.kixi.ks.SourceLocation
 import io.kixi.uom.Currency
@@ -99,8 +100,21 @@ class NativeTypeRegistry {
         "Email" -> emailType()
         "GeoPoint" -> geoPointType()
         "IO" -> ioType()
+        "KSException" -> ksExceptionType()
         else -> null
     }
+
+    // ========================================================================
+    // KSException
+    // ========================================================================
+
+    private fun ksExceptionType() = NativeTypeConstructor("KSException",
+        construct = { args, loc ->
+            if (args.size > 1) throw RuntimeError("KSException() expects a message", loc)
+            KSException(args.firstOrNull()?.toString() ?: "KSException", loc)
+        },
+        statics = emptyMap()
+    )
 
     // ========================================================================
     // Blob

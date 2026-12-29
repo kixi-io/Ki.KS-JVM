@@ -629,7 +629,9 @@ class ExpressionEvaluator(internal val interp: Interpreter) {
 
             // Built-in, native, and any JVM types — curated dispatch with
             // universal JVM reflection backstop (hostLang=true only)
-            else -> resolveWithFallback(obj, expr.member, expr.location)
+            // after a method the script added to the type (`extend String { ... }`)
+            else -> interp.findExtension(obj, expr.member)?.let { ExtensionBoundMethod(obj, it) }
+                ?: resolveWithFallback(obj, expr.member, expr.location)
         }
     }
 
@@ -682,6 +684,13 @@ class ExpressionEvaluator(internal val interp: Interpreter) {
                 is NSID -> interp.nativeTypes.getNSIDMember(obj, member, location)
                 is KiTag -> interp.nativeTypes.getTagMember(obj, member, location)
                 is Call -> interp.nativeTypes.getCallMember(obj, member, location)
+
+                // What a grid's find and findAll give: (coordinate, value)
+                is Pair<*, *> -> when (member) {
+                    "first" -> obj.first
+                    "second" -> obj.second
+                    else -> CuratedNotFound
+                }
 
                 // The error object a catch binds (RuntimeError, or a host exception
                 // reached through a typed catch): its parts, in every hostLang mode.

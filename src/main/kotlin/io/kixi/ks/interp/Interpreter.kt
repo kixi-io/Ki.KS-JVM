@@ -125,6 +125,33 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
         "Type"       to KSBuiltinType("Type"),
     )
 
+    /** Methods scripts added to built-in types (`extend String { ... }`), by type name, then method name. */
+    private val extensions = LinkedHashMap<String, MutableMap<String, KSFunction>>()
+
+    /** True when [name] is a built-in type, or a type bag's, that `extend` can add methods to. */
+    internal fun isExtensibleBuiltin(name: String): Boolean =
+        name in EXTENSIBLE_BUILTINS || io.kixi.types.TypeBags.typeNamed(name) != null
+
+    /** Adds [method] to the values of the built-in type [typeName]; a method of the same name is replaced. */
+    internal fun addExtension(typeName: String, method: KSFunction) {
+        extensions.getOrPut(typeName) { mutableMapOf() }[method.name] = method
+    }
+
+    /**
+     * The method called [name] that a script added to [value]'s built-in type, or null.
+     * The value's own type comes first (`Int`), then any other it counts as in an `is`
+     * check (an Int is a Long, a Tag is a Call).
+     */
+    internal fun findExtension(value: Any, name: String): KSFunction? {
+        if (extensions.isEmpty() || value is KSObject || value is KSStructInstance || value is KSEnumConstant) return null
+        extensions[ops.runtimeTypeName(value)]?.get(name)?.let { return it }
+        for ((typeName, methods) in extensions) {
+            val method = methods[name] ?: continue
+            if (ops.checkType(value, TypeRef(typeName, emptyList(), false, method.location))) return method
+        }
+        return null
+    }
+
     /** Current enum context for DPEC resolution (set during when subject evaluation). */
     internal var currentEnumContext: KSEnum? = null
 
@@ -682,6 +709,23 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
         arguments: List<Any?>,
         location: SourceLocation?,
         argNodes: List<Argument> = emptyList()
+    ): Any? = callWithThis(receiver, method, arguments, location, argNodes)
+
+    /** Call a method a script added to a built-in type: `this` is the value itself (a String, a Grid). */
+    internal fun callExtension(
+        receiver: Any,
+        method: KSFunction,
+        arguments: List<Any?>,
+        location: SourceLocation?,
+        argNodes: List<Argument> = emptyList()
+    ): Any? = callWithThis(receiver, method, arguments, location, argNodes)
+
+    private fun callWithThis(
+        receiver: Any,
+        method: KSFunction,
+        arguments: List<Any?>,
+        location: SourceLocation?,
+        argNodes: List<Argument>
     ): Any? {
         // Check recursion depth
         if (runtime.maxRecursionDepth > 0 && recursionDepth >= runtime.maxRecursionDepth) {
@@ -929,6 +973,8 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
                 callMethod(callee.receiver, callee.method, args, location, expr.arguments)
             is StructBoundMethod ->
                 callStructMethod(callee.receiver, callee.method, args, location, expr.arguments)
+            is ExtensionBoundMethod ->
+                callExtension(callee.receiver, callee.method, args, location, expr.arguments)
 
             // Generic Callable dispatch (NativeCallable, lambdas, …): positional.
             is Callable -> callee.call(this, args, location)
@@ -982,6 +1028,7 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
      * Supported receiver types:
      *   - KSObject (class instances): method lookup via klass.findMethod
      *   - KSStructInstance: method lookup via struct.findMethod
+     *   - Built-in types: methods added with `extend`
      *
      * @throws RuntimeError if the method doesn't exist or isn't declared `infix`.
      * @throws NullPointerError if the receiver is nil.
@@ -1027,10 +1074,19 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
                 }
                 callStructMethod(receiver, method, listOf(argument), location)
             }
-            else -> throw RuntimeError(
-                "Infix function '$name' is not supported on type '${ops.runtimeTypeName(receiver) ?: "Unknown"}'",
-                location
-            )
+            else -> {
+                val typeName = ops.runtimeTypeName(receiver) ?: "Unknown"
+                val method = findExtension(receiver, name)
+                    ?: throw RuntimeError("Infix function '$name' is not supported on type '$typeName'", location)
+                if (!method.declaration.isInfix) {
+                    throw RuntimeError(
+                        "Function '$name' on '$typeName' is not declared as 'infix'. " +
+                                "Add the 'infix' modifier or use dot-call syntax: receiver.${name}(arg)",
+                        location
+                    )
+                }
+                callExtension(receiver, method, listOf(argument), location)
+            }
         }
     }
 
@@ -1216,6 +1272,9 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
                     return StructBoundMethod(thisStruct, method)
                 }
             }
+
+            // In a method added to a built-in type: the type's other added methods
+            if (thisVal != null) findExtension(thisVal, name)?.let { return ExtensionBoundMethod(thisVal, it) }
         }
 
         // The built-in isMain: true in the script being run, false in a module's or
@@ -1491,13 +1550,19 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
      * `e.cause` through the host members). A typed clause takes the error when
      * [catchMatches] says so; clauses are tried in order; an unmatched error
      * propagates after `finally`.
+     *
+     * A host exception (Ki.Core's for units that don't fit, a Kotlin or Java
+     * library's) is caught too: the clauses see it as a [RuntimeError] whose cause
+     * it is. One that no clause takes goes on as itself, so the host sees no change.
      */
     private fun evaluateTry(expr: TryExpr): Any? {
         return try {
             evaluateBlock(expr.body)
-        } catch (e: RuntimeError) {
+        } catch (e: Exception) {
+            if (isSignal(e)) throw e
+            val error = e as? RuntimeError ?: hostError(e)
             for (catch in expr.catches) {
-                val bound = catchMatches(e, catch) ?: continue
+                val bound = catchMatches(error, catch) ?: continue
                 val catchEnv = environment.child("catch")
                 val previousEnv = environment
 
@@ -1515,6 +1580,23 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
             throw e
         } finally {
             expr.finallyBlock?.let { evaluateBlock(it) }
+        }
+    }
+
+    /** `return`, `break` and `continue` on their way out, or a host stopping the script: never a script's to catch. */
+    private fun isSignal(e: Exception): Boolean =
+        e is ReturnValue || e is BreakSignal || e is ContinueSignal ||
+                e is InterruptedException || e is java.util.concurrent.CancellationException
+
+    /** The error a `catch` sees for the host exception [e]: a [TypeError] for units that don't fit, else a [RuntimeError]. */
+    private fun hostError(e: Exception): RuntimeError {
+        // A KiException's message ends with its suggestion, which the new error adds again
+        val suggestion = (e as? io.kixi.KiException)?.suggestion
+        val message = (e.message ?: e.javaClass.simpleName).removeSuffix(" Suggestion: $suggestion")
+        return when (e) {
+            is io.kixi.uom.IncompatibleUnitsException, is io.kixi.uom.UndefinedUnitArithmeticException ->
+                TypeError(message, suggestion = suggestion, cause = e)
+            else -> RuntimeError(message, cause = e, suggestion = suggestion)
         }
     }
 
@@ -1588,6 +1670,13 @@ class Interpreter(internal val runtime: KSRuntime = KSRuntime.DEFAULT) {
     companion object {
         /** The built-in name that says whether code is in the script being run. */
         internal const val IS_MAIN = "isMain"
+
+        /** The built-in types `extend` can add methods to. */
+        private val EXTENSIBLE_BUILTINS = setOf(
+            "String", "Int", "Long", "Float", "Double", "Dec", "Bool", "Char", "List", "Map", "Range", "Regex",
+            "MatchResult", "Quantity", "Measure", "Vector", "Version", "Grid", "Coordinate", "Blob", "NSID",
+            "Call", "Tag", "Currency", "Email", "GeoPoint"
+        )
 
         /**
          * The error for assigning the built-in `isMain` (`isMain = x`, `isMain++`)
